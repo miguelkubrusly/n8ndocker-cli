@@ -1,0 +1,880 @@
+#!/usr/bin/env bash
+set -uo pipefail
+
+SCRIPT_NAME="n8ndocker"
+DRY_RUN=0
+VERBOSE=0
+IS_WSL=0
+LAST_SNAPSHOT_DIR=""
+LAST_WORKFLOW_COUNT=0
+
+if grep -qiE 'microsoft|wsl' /proc/version 2>/dev/null; then
+  IS_WSL=1
+else
+  IS_WSL=0
+fi
+export IS_WSL
+
+log() {
+  printf '%s\n' "$*"
+}
+
+log_warn() {
+  printf 'aviso: %s\n' "$*" >&2
+}
+
+log_error() {
+  printf 'erro: %s\n' "$*" >&2
+}
+
+fatal() {
+  local code="$1"
+  shift
+  log_error "$*"
+  exit "$code"
+}
+
+usage() {
+  cat <<'EOF'
+Uso: n8ndocker [--verbose] [--dry-run] <comando> [opcoes]
+
+Comandos:
+  init    Prepara configuracao e estrutura de backup.
+  backup  Exporta workflows do n8n com controle de versao.
+  sync    Executa pull, backup e push do repositorio de backups.
+
+Opcoes globais:
+  --verbose   Ativa modo detalhado (set -x).
+  --dry-run   Exibe comandos sem executa-los.
+  -h, --help  Exibe esta ajuda.
+EOF
+}
+
+quote_cmd() {
+  local buffer="" part
+  for part in "$@"; do
+    if [[ -z "$buffer" ]]; then
+      buffer="$(printf '%q' "$part")"
+    else
+      buffer+=" $(printf '%q' "$part")"
+    fi
+  done
+  printf '%s' "$buffer"
+}
+
+run_cmd() {
+  if [[ $DRY_RUN -eq 1 ]]; then
+    log "[dry-run] $(quote_cmd "$@")"
+    return 0
+  fi
+  "$@"
+}
+
+trim() {
+  local str="$1"
+  str="${str#"${str%%[![:space:]]*}"}"
+  str="${str%"${str##*[![:space:]]}"}"
+  printf '%s' "$str"
+}
+
+abs_path() {
+  local path="$1"
+  if command -v realpath >/dev/null 2>&1; then
+    realpath --canonicalize-missing "$path"
+  else
+    local dir
+    dir=$(dirname "$path")
+    local base
+    base=$(basename "$path")
+    (cd "$dir" 2>/dev/null && printf '%s/%s\n' "$(pwd)" "$base") || printf '%s/%s\n' "$dir" "$base"
+  fi
+}
+
+rel_path() {
+  local target="$1"
+  local base="$2"
+  if command -v realpath >/dev/null 2>&1; then
+    local rel
+    rel=$(realpath --relative-to="$base" "$target" 2>/dev/null)
+    if [[ -n "$rel" ]]; then
+      printf '%s' "$rel"
+      return 0
+    fi
+  fi
+  printf '%s' "$target"
+}
+
+normalize_rel_path() {
+  local base="$1"
+  local target="$2"
+  if [[ "$target" == /* ]]; then
+    local rel
+    rel=$(rel_path "$target" "$base")
+    if [[ "$rel" == "$target" ]]; then
+      printf '%s' "$target"
+    else
+      if [[ "$rel" == .* ]]; then
+        printf '%s' "$rel"
+      else
+        printf './%s' "$rel"
+      fi
+    fi
+  else
+    if [[ "$target" == .* ]]; then
+      printf '%s' "$target"
+    else
+      printf './%s' "$target"
+    fi
+  fi
+}
+
+resolve_path_relative() {
+  local base="$1"
+  local path="$2"
+  if [[ "$path" == /* ]]; then
+    abs_path "$path"
+  else
+    abs_path "$base/$path"
+  fi
+}
+
+check_wsl_path() {
+  local path="$1"
+  if [[ "$IS_WSL" -eq 1 && "$path" == /mnt/* ]]; then
+    log_warn "Destino de backup $path esta sob /mnt/. Prefira um caminho no seu HOME Linux para melhor desempenho e compatibilidade com bind-mounts."
+  fi
+}
+
+check_docker_prereqs() {
+  if ! command -v docker >/dev/null 2>&1; then
+    fatal 1 "docker CLI nao encontrado. Instale o Docker Desktop com backend WSL 2 e habilite a integracao."
+  fi
+  if [[ $DRY_RUN -eq 1 ]]; then
+    log "[dry-run] docker info"
+  else
+    if ! docker info >/dev/null 2>&1; then
+      fatal 1 "docker info falhou. Garanta que o Docker Desktop esteja ativo e com integracao WSL habilitada."
+    fi
+  fi
+  if [[ $DRY_RUN -eq 1 ]]; then
+    log "[dry-run] docker compose version"
+  else
+    if ! docker compose version >/dev/null 2>&1; then
+      fatal 1 "docker compose plugin nao encontrado."
+    fi
+  fi
+}
+
+discover_compose_file() {
+  local dir="$1"
+  if [[ -f "$dir/compose.yml" ]]; then
+    abs_path "$dir/compose.yml"
+    return 0
+  fi
+  if [[ -f "$dir/docker-compose.yml" ]]; then
+    abs_path "$dir/docker-compose.yml"
+    return 0
+  fi
+  return 1
+}
+
+discover_n8n_service() {
+  local project_dir="$1"
+  local compose_file="$2"
+  local -a compose_base=(docker compose --project-directory "$project_dir" -f "$compose_file")
+  local -a services=()
+  if ! mapfile -t services < <("${compose_base[@]}" config --services 2>/dev/null); then
+    return 1
+  fi
+  local svc
+  for svc in "${services[@]}"; do
+    local lower="${svc,,}"
+    if [[ "$lower" == *n8n* ]]; then
+      printf '%s\n' "$svc"
+      return 0
+    fi
+  done
+
+  local current=""
+  local in_services=0
+  while IFS= read -r line; do
+    if [[ $line =~ ^services: ]]; then
+      in_services=1
+      continue
+    fi
+    if [[ $in_services -eq 1 ]]; then
+      if [[ $line =~ ^[[:space:]]{2}([A-Za-z0-9._-]+):[[:space:]]*$ ]]; then
+        current="${BASH_REMATCH[1]}"
+        continue
+      fi
+      if [[ -n "$current" && $line =~ ^[[:space:]]{4}image:[[:space:]]*([^[:space:]]+).* ]]; then
+        local image="${BASH_REMATCH[1]}"
+        image="${image#\"}"
+        image="${image%\"}"
+        local lower_image="${image,,}"
+        if [[ "$lower_image" == n8n* ]]; then
+          printf '%s\n' "$current"
+          return 0
+        fi
+      fi
+    fi
+  done < <("${compose_base[@]}" config 2>/dev/null)
+
+  return 1
+}
+
+CONFIG_COMPOSE_FILE=""
+CONFIG_SERVICE=""
+CONFIG_PROJECT=""
+CONFIG_BACKUP_ROOT=""
+
+load_config() {
+  local file="$1"
+  if [[ ! -f "$file" ]]; then
+    fatal 1 "arquivo de configuracao nao encontrado: $file. Execute 'n8ndocker init'."
+  fi
+  CONFIG_COMPOSE_FILE=""
+  CONFIG_SERVICE=""
+  CONFIG_PROJECT=""
+  CONFIG_BACKUP_ROOT=""
+
+  local line key value
+  while IFS= read -r line; do
+    [[ -z "$line" ]] && continue
+    [[ "$line" =~ ^# ]] && continue
+    if [[ "$line" == *:* ]]; then
+      key=$(trim "${line%%:*}")
+      value=$(trim "${line#*:}")
+      case "$key" in
+        compose_file) CONFIG_COMPOSE_FILE="$value" ;;
+        service) CONFIG_SERVICE="$value" ;;
+        project) CONFIG_PROJECT="$value" ;;
+        backup_root) CONFIG_BACKUP_ROOT="$value" ;;
+      esac
+    fi
+  done <"$file"
+
+  if [[ -z "$CONFIG_COMPOSE_FILE" || -z "$CONFIG_SERVICE" || -z "$CONFIG_PROJECT" || -z "$CONFIG_BACKUP_ROOT" ]]; then
+    fatal 1 "arquivo .n8ndocker.yml incompleto em $file."
+  fi
+}
+
+write_config_file() {
+  local path="$1"
+  local content="$2"
+  if [[ $DRY_RUN -eq 1 ]]; then
+    log "[dry-run] cat <<'EOF' > $path"
+    printf '%s\n' "$content"
+    log "[dry-run] EOF"
+  else
+    printf '%s\n' "$content" >"$path"
+  fi
+}
+
+extract_json_field() {
+  local file="$1"
+  local key="$2"
+  local line
+  line=$(grep -m1 "\"$key\"" "$file")
+  if [[ -z "$line" ]]; then
+    return 1
+  fi
+  if [[ $line =~ \"$key\"[[:space:]]*:[[:space:]]*\"([^\"]+)\" ]]; then
+    printf '%s' "${BASH_REMATCH[1]}"
+    return 0
+  fi
+  if [[ $line =~ \"$key\"[[:space:]]*:[[:space:]]*([0-9]+) ]]; then
+    printf '%s' "${BASH_REMATCH[1]}"
+    return 0
+  fi
+  return 1
+}
+
+slugify() {
+  local raw="$1"
+  raw=$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]')
+  local slug
+  slug=$(printf '%s' "$raw" | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//; s/-+/-/g')
+  if [[ -z "$slug" ]]; then
+    slug="workflow"
+  fi
+  if ((${#slug} > 80)); then
+    slug="${slug:0:80}"
+    slug="${slug%-}"
+  fi
+  if [[ -z "$slug" ]]; then
+    slug="workflow"
+  fi
+  printf '%s' "$slug"
+}
+
+sanitize_workflow_files() {
+  local dir="$1"
+  if [[ ! -d "$dir" ]]; then
+    return 0
+  fi
+  shopt -s nullglob
+  local file
+  for file in "$dir"/*.json; do
+    local id
+    if ! id=$(extract_json_field "$file" "id"); then
+      log_warn "Nao foi possivel extrair id de $(basename "$file"); mantendo nome original."
+      continue
+    fi
+    local name
+    if ! name=$(extract_json_field "$file" "name"); then
+      name="workflow"
+    fi
+    local slug
+    slug=$(slugify "$name")
+    local target="$dir/${id}__${slug}.json"
+    local counter=1
+    while [[ "$target" != "$file" && -e "$target" ]]; do
+      target="$dir/${id}__${slug}-${counter}.json"
+      counter=$((counter + 1))
+    done
+    if [[ "$target" != "$file" ]]; then
+      if ! run_cmd mv "$file" "$target"; then
+        fatal 4 "Falha ao renomear $(basename "$file") para $(basename "$target")."
+      fi
+    fi
+  done
+  shopt -u nullglob
+}
+
+update_latest() {
+  local snapshot="$1"
+  local latest="$2"
+  local tmp="${latest}.tmp"
+  local backup="${latest}.bak"
+
+  if ! run_cmd rm -rf "$tmp"; then
+    fatal 4 "Falha ao remover $tmp."
+  fi
+  if ! run_cmd mkdir -p "$tmp"; then
+    fatal 4 "Falha ao criar $tmp."
+  fi
+  if ! run_cmd cp -a "$snapshot/." "$tmp/"; then
+    fatal 4 "Falha ao copiar conteudo para latest."
+  fi
+
+  if [[ -d "$backup" ]]; then
+    if ! run_cmd rm -rf "$backup"; then
+      fatal 4 "Falha ao remover $backup."
+    fi
+  fi
+
+  if [[ -d "$latest" ]]; then
+    if ! run_cmd mv "$latest" "$backup"; then
+      fatal 4 "Falha ao preparar substituicao de $latest."
+    fi
+  fi
+
+  if ! run_cmd mv "$tmp" "$latest"; then
+    if [[ -d "$backup" ]]; then
+      run_cmd mv "$backup" "$latest" >/dev/null 2>&1 || log_warn "Rollback de latest falhou; revise manualmente."
+    fi
+    fatal 4 "Falha ao atualizar $latest."
+  fi
+
+  if [[ -d "$backup" ]]; then
+    if ! run_cmd rm -rf "$backup"; then
+      log_warn "Nao foi possivel remover $backup; remova manualmente."
+    fi
+  fi
+}
+perform_backup() {
+  local project_dir="$1"
+  local compose_file="$2"
+  local service="$3"
+  local project="$4"
+  local backup_root="$5"
+
+  check_wsl_path "$backup_root"
+
+  local backup_user="$backup_root/$USER"
+  local archive_dir="$backup_user/archive"
+  local latest_dir="$backup_user/latest"
+  local timestamp
+  timestamp=$(date -u +"%Y-%m-%dT%H-%M-%SZ")
+  local snapshot_dir="$archive_dir/$timestamp"
+
+  LAST_SNAPSHOT_DIR="$snapshot_dir"
+
+  if ! run_cmd mkdir -p "$snapshot_dir/workflows"; then
+    fatal 4 "Falha ao criar diretorio $snapshot_dir."
+  fi
+  if ! run_cmd mkdir -p "$latest_dir"; then
+    fatal 4 "Falha ao preparar $latest_dir."
+  fi
+
+  local -a compose_base=(docker compose --project-directory "$project_dir" -f "$compose_file")
+  if [[ -n "$project" ]]; then
+    compose_base+=(--project-name "$project")
+  fi
+
+  if [[ $DRY_RUN -eq 0 ]]; then
+    local running
+    running=$("${compose_base[@]}" ps --status=running --services 2>/dev/null || true)
+    local found=0
+    local svc
+    while IFS= read -r svc; do
+      [[ -z "$svc" ]] && continue
+      if [[ "$svc" == "$service" ]]; then
+        found=1
+        break
+      fi
+    done <<<"$running"
+    if [[ $found -eq 0 ]]; then
+      fatal 2 "Servico $service nao esta em execucao. Use 'docker compose up -d $service' antes do backup."
+    fi
+  else
+    log "[dry-run] $(quote_cmd "${compose_base[@]}" ps --status=running --services)  # verificacao de servico"
+  fi
+
+  local prep_cmd="rm -rf /tmp/n8n_bak && mkdir -p /tmp/n8n_bak && rm -f /tmp/export_all.json"
+  if ! run_cmd "${compose_base[@]}" exec -T -u node "$service" bash -lc "$prep_cmd"; then
+    fatal 3 "Falha ao preparar diretorios temporarios no container."
+  fi
+
+  if ! run_cmd "${compose_base[@]}" exec -T -u node "$service" n8n export:workflow --backup --output /tmp/n8n_bak/; then
+    fatal 3 "Falha ao exportar workflows com flag --backup."
+  fi
+  if ! run_cmd "${compose_base[@]}" exec -T -u node "$service" n8n export:workflow --all --output /tmp/export_all.json; then
+    fatal 3 "Falha ao gerar export_all.json."
+  fi
+
+  if ! run_cmd "${compose_base[@]}" cp "$service":/tmp/n8n_bak/. "$snapshot_dir/workflows/"; then
+    fatal 4 "Falha ao copiar workflows do container para $snapshot_dir."
+  fi
+  if ! run_cmd "${compose_base[@]}" cp "$service":/tmp/export_all.json "$snapshot_dir/export_all.json"; then
+    fatal 4 "Falha ao copiar export_all.json."
+  fi
+
+  local cleanup_cmd="rm -rf /tmp/n8n_bak /tmp/export_all.json"
+  if ! run_cmd "${compose_base[@]}" exec -T -u node "$service" bash -lc "$cleanup_cmd"; then
+    log_warn "Nao foi possivel limpar artefatos temporarios no container."
+  fi
+
+  sanitize_workflow_files "$snapshot_dir/workflows"
+  update_latest "$snapshot_dir" "$latest_dir"
+
+  local count=0
+  if [[ $DRY_RUN -eq 0 && -d "$snapshot_dir/workflows" ]]; then
+    count=$(find "$snapshot_dir/workflows" -maxdepth 1 -type f -name '*.json' 2>/dev/null | wc -l | tr -d '[:space:]')
+  fi
+  LAST_WORKFLOW_COUNT=$count
+}
+cmd_init() {
+  local compose_override=""
+  local service_override=""
+  local backup_override=""
+  local project_path="."
+  local positional=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --compose-file)
+        [[ $# -lt 2 ]] && fatal 1 "Faltou argumento para --compose-file."
+        compose_override="$2"
+        shift 2
+        ;;
+      --service)
+        [[ $# -lt 2 ]] && fatal 1 "Faltou argumento para --service."
+        service_override="$2"
+        shift 2
+        ;;
+      --backup-root)
+        [[ $# -lt 2 ]] && fatal 1 "Faltou argumento para --backup-root."
+        backup_override="$2"
+        shift 2
+        ;;
+      -h|--help)
+        cat <<'EOF'
+Uso: n8ndocker init [opcoes] [DIR]
+  --compose-file <arquivo>   Usa o arquivo compose informado.
+  --service <nome>           Forca o nome do servico n8n.
+  --backup-root <caminho>    Define o destino raiz dos backups.
+DIR padrao: diretoria atual.
+EOF
+        return 0
+        ;;
+      -*)
+        fatal 1 "Opcao desconhecida: $1"
+        ;;
+      *)
+        positional+=("$1")
+        shift
+        ;;
+    esac
+  done
+  if [[ ${#positional[@]} -gt 1 ]]; then
+    fatal 1 "Informe no maximo um diretorio."
+  fi
+  if [[ ${#positional[@]} -eq 1 ]]; then
+    project_path="${positional[0]}"
+  fi
+
+  local project_dir
+  project_dir=$(abs_path "$project_path")
+  if [[ ! -d "$project_dir" ]]; then
+    fatal 1 "Diretorio do projeto inexistente: $project_dir"
+  fi
+
+  check_docker_prereqs
+
+  local compose_file
+  if [[ -n "$compose_override" ]]; then
+    compose_file=$(resolve_path_relative "$project_dir" "$compose_override")
+    if [[ ! -f "$compose_file" ]]; then
+      fatal 1 "Arquivo compose nao encontrado: $compose_override"
+    fi
+  else
+    if ! compose_file=$(discover_compose_file "$project_dir"); then
+      fatal 1 "Nao foi possivel encontrar compose.yml ou docker-compose.yml em $project_dir. Informe via --compose-file."
+    fi
+  fi
+
+  local service_name
+  if [[ -n "$service_override" ]]; then
+    service_name="$service_override"
+  else
+    if ! service_name=$(discover_n8n_service "$project_dir" "$compose_file"); then
+      fatal 1 "Nao foi possivel detectar o servico n8n automaticamente. Use --service."
+    fi
+  fi
+
+  local backup_root_path
+  if [[ -n "$backup_override" ]]; then
+    backup_root_path=$(resolve_path_relative "$project_dir" "$backup_override")
+  else
+    backup_root_path="$project_dir/${service_name}_workflows_bak"
+  fi
+  local backup_root_abs
+  backup_root_abs=$(abs_path "$backup_root_path")
+
+  check_wsl_path "$backup_root_abs"
+
+  if ! run_cmd mkdir -p "$backup_root_abs/$USER/archive"; then
+    fatal 4 "Falha ao criar diretorio de archive."
+  fi
+  if ! run_cmd mkdir -p "$backup_root_abs/$USER/latest"; then
+    fatal 4 "Falha ao criar diretorio latest."
+  fi
+
+  local config_path="$project_dir/.n8ndocker.yml"
+  local compose_rel
+  compose_rel=$(normalize_rel_path "$project_dir" "$compose_file")
+  local backup_rel
+  backup_rel=$(normalize_rel_path "$project_dir" "$backup_root_abs")
+
+  local config_content
+  config_content="compose_file: $compose_rel"$'\n'"service: $service_name"$'\n'"project: $service_name"$'\n'"backup_root: $backup_rel"
+
+  write_config_file "$config_path" "$config_content"
+
+  if command -v git >/dev/null 2>&1; then
+    if [[ $DRY_RUN -eq 1 ]]; then
+      log "[dry-run] git -C $backup_root_abs rev-parse --is-inside-work-tree || git -C $backup_root_abs init"
+    else
+      if ! git -C "$backup_root_abs" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        if ! git -C "$backup_root_abs" init >/dev/null 2>&1; then
+          fatal 4 "Falha ao inicializar repositorio Git em $backup_root_abs."
+        fi
+      fi
+    fi
+  else
+    log_warn "git nao encontrado; pulando inicializacao do repositorio em $backup_root_abs."
+  fi
+
+  log "IS_WSL=$IS_WSL"
+  log "Projeto: $project_dir"
+  log "Compose: $compose_rel"
+  log "Servico n8n: $service_name"
+  log "Backup root: $backup_root_abs"
+  log "Configuracao gravada em: $config_path"
+  log "Proximo passo: cd \"$project_dir\" && n8ndocker backup ."
+}
+
+cmd_backup() {
+  local compose_override=""
+  local service_override=""
+  local backup_override=""
+  local project_path="."
+  local positional=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --compose-file)
+        [[ $# -lt 2 ]] && fatal 1 "Faltou argumento para --compose-file."
+        compose_override="$2"
+        shift 2
+        ;;
+      --service)
+        [[ $# -lt 2 ]] && fatal 1 "Faltou argumento para --service."
+        service_override="$2"
+        shift 2
+        ;;
+      --backup-root)
+        [[ $# -lt 2 ]] && fatal 1 "Faltou argumento para --backup-root."
+        backup_override="$2"
+        shift 2
+        ;;
+      -h|--help)
+        cat <<'EOF'
+Uso: n8ndocker backup [opcoes] [DIR]
+  --compose-file <arquivo>   Sobrescreve o compose do projeto.
+  --service <nome>           Sobrescreve o servico n8n.
+  --backup-root <caminho>    Sobrescreve o destino do backup.
+DIR padrao: diretoria atual.
+EOF
+        return 0
+        ;;
+      -*)
+        fatal 1 "Opcao desconhecida: $1"
+        ;;
+      *)
+        positional+=("$1")
+        shift
+        ;;
+    esac
+  done
+  if [[ ${#positional[@]} -gt 1 ]]; then
+    fatal 1 "Informe no maximo um diretorio."
+  fi
+  if [[ ${#positional[@]} -eq 1 ]]; then
+    project_path="${positional[0]}"
+  fi
+
+  local project_dir
+  project_dir=$(abs_path "$project_path")
+  if [[ ! -d "$project_dir" ]]; then
+    fatal 1 "Diretorio do projeto inexistente: $project_dir"
+  fi
+
+  check_docker_prereqs
+
+  local config_path="$project_dir/.n8ndocker.yml"
+  load_config "$config_path"
+
+  local compose_value="$CONFIG_COMPOSE_FILE"
+  if [[ -n "$compose_override" ]]; then
+    compose_value="$compose_override"
+  fi
+  local compose_file
+  compose_file=$(resolve_path_relative "$project_dir" "$compose_value")
+  if [[ ! -f "$compose_file" ]]; then
+    fatal 1 "Arquivo compose nao encontrado: $compose_file"
+  fi
+
+  local service_name="$CONFIG_SERVICE"
+  local project_name="$CONFIG_PROJECT"
+  if [[ -n "$service_override" ]]; then
+    service_name="$service_override"
+    project_name="$service_name"
+  fi
+
+  local backup_value="$CONFIG_BACKUP_ROOT"
+  if [[ -n "$backup_override" ]]; then
+    backup_value="$backup_override"
+  fi
+  local backup_root_abs
+  backup_root_abs=$(resolve_path_relative "$project_dir" "$backup_value")
+
+  perform_backup "$project_dir" "$compose_file" "$service_name" "$project_name" "$backup_root_abs"
+
+  local latest_dir="$backup_root_abs/$USER/latest"
+  log "Snapshot: $LAST_SNAPSHOT_DIR"
+  log "Workflows exportados: $LAST_WORKFLOW_COUNT"
+  log "Pasta latest atualizada: $latest_dir"
+  log "Arquivo export_all.json: $LAST_SNAPSHOT_DIR/export_all.json"
+}
+
+cmd_sync() {
+  local compose_override=""
+  local service_override=""
+  local backup_override=""
+  local project_path="."
+  local positional=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --compose-file)
+        [[ $# -lt 2 ]] && fatal 1 "Faltou argumento para --compose-file."
+        compose_override="$2"
+        shift 2
+        ;;
+      --service)
+        [[ $# -lt 2 ]] && fatal 1 "Faltou argumento para --service."
+        service_override="$2"
+        shift 2
+        ;;
+      --backup-root)
+        [[ $# -lt 2 ]] && fatal 1 "Faltou argumento para --backup-root."
+        backup_override="$2"
+        shift 2
+        ;;
+      -h|--help)
+        cat <<'EOF'
+Uso: n8ndocker sync [opcoes] [DIR]
+  --compose-file <arquivo>   Sobrescreve o compose do projeto.
+  --service <nome>           Sobrescreve o servico n8n.
+  --backup-root <caminho>    Sobrescreve o destino do backup.
+Executa pull -> backup -> commit/push.
+EOF
+        return 0
+        ;;
+      -*)
+        fatal 1 "Opcao desconhecida: $1"
+        ;;
+      *)
+        positional+=("$1")
+        shift
+        ;;
+    esac
+  done
+  if [[ ${#positional[@]} -gt 1 ]]; then
+    fatal 1 "Informe no maximo um diretorio."
+  fi
+  if [[ ${#positional[@]} -eq 1 ]]; then
+    project_path="${positional[0]}"
+  fi
+
+  local project_dir
+  project_dir=$(abs_path "$project_path")
+  if [[ ! -d "$project_dir" ]]; then
+    fatal 1 "Diretorio do projeto inexistente: $project_dir"
+  fi
+
+  check_docker_prereqs
+
+  local config_path="$project_dir/.n8ndocker.yml"
+  load_config "$config_path"
+
+  local compose_value="$CONFIG_COMPOSE_FILE"
+  if [[ -n "$compose_override" ]]; then
+    compose_value="$compose_override"
+  fi
+  local compose_file
+  compose_file=$(resolve_path_relative "$project_dir" "$compose_value")
+  if [[ ! -f "$compose_file" ]]; then
+    fatal 1 "Arquivo compose nao encontrado: $compose_file"
+  fi
+
+  local service_name="$CONFIG_SERVICE"
+  local project_name="$CONFIG_PROJECT"
+  if [[ -n "$service_override" ]]; then
+    service_name="$service_override"
+    project_name="$service_name"
+  fi
+
+  local backup_value="$CONFIG_BACKUP_ROOT"
+  if [[ -n "$backup_override" ]]; then
+    backup_value="$backup_override"
+  fi
+  local backup_root_abs
+  backup_root_abs=$(resolve_path_relative "$project_dir" "$backup_value")
+
+  if ! command -v git >/dev/null 2>&1; then
+    fatal 1 "git nao encontrado; necessario para executar sync."
+  fi
+
+  if git -C "$backup_root_abs" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    local remotes
+    remotes=$(git -C "$backup_root_abs" remote 2>/dev/null)
+    if [[ -n "$remotes" ]]; then
+      if ! run_cmd git -C "$backup_root_abs" pull --rebase; then
+        fatal 5 "git pull --rebase falhou em $backup_root_abs."
+      fi
+    else
+      log_warn "Repositorio em $backup_root_abs sem remoto; pull ignorado."
+    fi
+  else
+    log_warn "$backup_root_abs nao parece ser um repositorio Git; pull sera ignorado."
+  fi
+
+  perform_backup "$project_dir" "$compose_file" "$service_name" "$project_name" "$backup_root_abs"
+
+  if git -C "$backup_root_abs" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    if ! run_cmd git -C "$backup_root_abs" add -A; then
+      fatal 4 "git add falhou em $backup_root_abs."
+    fi
+    if [[ $DRY_RUN -eq 0 ]]; then
+      if git -C "$backup_root_abs" diff --cached --quiet >/dev/null 2>&1; then
+        log "Nenhuma alteracao para commit em $backup_root_abs."
+      else
+        local iso
+        iso=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+        local message="backup(${USER}) ${iso} [workflows:${LAST_WORKFLOW_COUNT}]"
+        if ! run_cmd git -C "$backup_root_abs" commit -m "$message"; then
+          fatal 4 "git commit falhou em $backup_root_abs."
+        fi
+        if git -C "$backup_root_abs" remote get-url origin >/dev/null 2>&1; then
+          if ! run_cmd git -C "$backup_root_abs" push; then
+            fatal 5 "git push falhou para o remoto origin."
+          fi
+        else
+          fatal 5 "Remoto 'origin' nao configurado em $backup_root_abs. Configure com 'git remote add origin <url>'."
+        fi
+      fi
+    else
+      log "[dry-run] git -C $backup_root_abs diff --cached --quiet"
+      log "[dry-run] git -C $backup_root_abs commit -m \"backup(${USER}) ...\""
+      log "[dry-run] git -C $backup_root_abs push"
+    fi
+  else
+    log_warn "$backup_root_abs nao e um repositorio Git; commit e push foram ignorados."
+  fi
+
+  local latest_dir="$backup_root_abs/$USER/latest"
+  log "Snapshot: $LAST_SNAPSHOT_DIR"
+  log "Workflows exportados: $LAST_WORKFLOW_COUNT"
+  log "Pasta latest atualizada: $latest_dir"
+  log "Arquivo export_all.json: $LAST_SNAPSHOT_DIR/export_all.json"
+}
+main() {
+  if [[ $# -eq 0 ]]; then
+    usage
+    exit 1
+  fi
+
+  local subcommand=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --verbose)
+        VERBOSE=1
+        shift
+        ;;
+      --dry-run)
+        DRY_RUN=1
+        shift
+        ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      init|backup|sync)
+        subcommand="$1"
+        shift
+        break
+        ;;
+      *)
+        fatal 1 "Opcao desconhecida: $1"
+        ;;
+    esac
+  done
+
+  if [[ -z "$subcommand" ]]; then
+    usage
+    exit 1
+  fi
+
+  if [[ $VERBOSE -eq 1 ]]; then
+    set -x
+  fi
+
+  case "$subcommand" in
+    init) cmd_init "$@" ;;
+    backup) cmd_backup "$@" ;;
+    sync) cmd_sync "$@" ;;
+  esac
+}
+
+main "$@"
