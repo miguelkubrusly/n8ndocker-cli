@@ -223,6 +223,63 @@ discover_n8n_service() {
   return 1
 }
 
+discover_project_name() {
+  local project_dir="$1"
+  local compose_file="$2"
+
+  local env_name="${COMPOSE_PROJECT_NAME:-}"
+  env_name=$(trim "$env_name")
+  if [[ -n "$env_name" ]]; then
+    printf '%s\n' "$env_name"
+    return 0
+  fi
+
+  local default_name
+  default_name=$(basename "$project_dir")
+
+  local -a compose_base=(docker compose --project-directory "$project_dir" -f "$compose_file")
+
+  local config_name
+  config_name=$("${compose_base[@]}" config 2>/dev/null | awk 'match($0, /^name:[[:space:]]*(.+)$/, arr) {print arr[1]; exit}')
+  config_name=$(trim "${config_name:-}")
+  config_name="${config_name#\"}"
+  config_name="${config_name%\"}"
+  if [[ -n "$config_name" ]]; then
+    printf '%s\n' "$config_name"
+    return 0
+  fi
+
+  local project_json
+  project_json=$("${compose_base[@]}" ps --format json 2>/dev/null | grep -o '"Project":"[^"]*"' | head -n1)
+  if [[ -n "$project_json" ]]; then
+    local candidate="${project_json#\"Project\":\"}"
+    candidate="${candidate%\"}"
+    candidate=$(trim "$candidate")
+    if [[ -n "$candidate" ]]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  fi
+
+  printf '%s\n' "$default_name"
+}
+
+compose_service_running() {
+  local service="$1"
+  shift
+  local -a compose_cmd=("$@")
+  local running
+  running=$("${compose_cmd[@]}" ps --status=running --services 2>/dev/null || true)
+  local svc
+  while IFS= read -r svc; do
+    [[ -z "$svc" ]] && continue
+    if [[ "$svc" == "$service" ]]; then
+      return 0
+    fi
+  done <<<"$running"
+  return 1
+}
+
 CONFIG_COMPOSE_FILE=""
 CONFIG_SERVICE=""
 CONFIG_PROJECT=""
@@ -409,50 +466,47 @@ perform_backup() {
   fi
 
   local -a compose_base=(docker compose --project-directory "$project_dir" -f "$compose_file")
-  if [[ -n "$project" ]]; then
-    compose_base+=(--project-name "$project")
+  local -a compose_cmd=("${compose_base[@]}")
+  local compose_project="$project"
+  if [[ -n "$compose_project" ]]; then
+    compose_cmd+=(--project-name "$compose_project")
   fi
 
   if [[ $DRY_RUN -eq 0 ]]; then
-    local running
-    running=$("${compose_base[@]}" ps --status=running --services 2>/dev/null || true)
-    local found=0
-    local svc
-    while IFS= read -r svc; do
-      [[ -z "$svc" ]] && continue
-      if [[ "$svc" == "$service" ]]; then
-        found=1
-        break
+    if ! compose_service_running "$service" "${compose_cmd[@]}"; then
+      if [[ -n "$compose_project" ]] && compose_service_running "$service" "${compose_base[@]}"; then
+        log_warn "Servico $service encontrado usando o project name padrao. Atualize project em .n8ndocker.yml se necessario."
+        compose_cmd=("${compose_base[@]}")
+        compose_project=""
+      else
+        fatal 2 "Servico $service nao esta em execucao. Use 'docker compose up -d $service' antes do backup."
       fi
-    done <<<"$running"
-    if [[ $found -eq 0 ]]; then
-      fatal 2 "Servico $service nao esta em execucao. Use 'docker compose up -d $service' antes do backup."
     fi
   else
-    log "[dry-run] $(quote_cmd "${compose_base[@]}" ps --status=running --services)  # verificacao de servico"
+    log "[dry-run] $(quote_cmd "${compose_cmd[@]}" ps --status=running --services)  # verificacao de servico"
   fi
 
   local prep_cmd="rm -rf /tmp/n8n_bak && mkdir -p /tmp/n8n_bak && rm -f /tmp/export_all.json"
-  if ! run_cmd "${compose_base[@]}" exec -T -u node "$service" bash -lc "$prep_cmd"; then
+  if ! run_cmd "${compose_cmd[@]}" exec -T -u node "$service" bash -lc "$prep_cmd"; then
     fatal 3 "Falha ao preparar diretorios temporarios no container."
   fi
 
-  if ! run_cmd "${compose_base[@]}" exec -T -u node "$service" n8n export:workflow --backup --output /tmp/n8n_bak/; then
+  if ! run_cmd "${compose_cmd[@]}" exec -T -u node "$service" n8n export:workflow --backup --output /tmp/n8n_bak/; then
     fatal 3 "Falha ao exportar workflows com flag --backup."
   fi
-  if ! run_cmd "${compose_base[@]}" exec -T -u node "$service" n8n export:workflow --all --output /tmp/export_all.json; then
+  if ! run_cmd "${compose_cmd[@]}" exec -T -u node "$service" n8n export:workflow --all --output /tmp/export_all.json; then
     fatal 3 "Falha ao gerar export_all.json."
   fi
 
-  if ! run_cmd "${compose_base[@]}" cp "$service":/tmp/n8n_bak/. "$snapshot_dir/workflows/"; then
+  if ! run_cmd "${compose_cmd[@]}" cp "$service":/tmp/n8n_bak/. "$snapshot_dir/workflows/"; then
     fatal 4 "Falha ao copiar workflows do container para $snapshot_dir."
   fi
-  if ! run_cmd "${compose_base[@]}" cp "$service":/tmp/export_all.json "$snapshot_dir/export_all.json"; then
+  if ! run_cmd "${compose_cmd[@]}" cp "$service":/tmp/export_all.json "$snapshot_dir/export_all.json"; then
     fatal 4 "Falha ao copiar export_all.json."
   fi
 
   local cleanup_cmd="rm -rf /tmp/n8n_bak /tmp/export_all.json"
-  if ! run_cmd "${compose_base[@]}" exec -T -u node "$service" bash -lc "$cleanup_cmd"; then
+  if ! run_cmd "${compose_cmd[@]}" exec -T -u node "$service" bash -lc "$cleanup_cmd"; then
     log_warn "Nao foi possivel limpar artefatos temporarios no container."
   fi
 
@@ -567,8 +621,14 @@ EOF
   local backup_rel
   backup_rel=$(normalize_rel_path "$project_dir" "$backup_root_abs")
 
+  local project_name
+  project_name=$(discover_project_name "$project_dir" "$compose_file")
+  if [[ -z "$project_name" ]]; then
+    project_name=$(basename "$project_dir")
+  fi
+
   local config_content
-  config_content="compose_file: $compose_rel"$'\n'"service: $service_name"$'\n'"project: $service_name"$'\n'"backup_root: $backup_rel"
+  config_content="compose_file: $compose_rel"$'\n'"service: $service_name"$'\n'"project: $project_name"$'\n'"backup_root: $backup_rel"
 
   write_config_file "$config_path" "$config_content"
 
@@ -669,7 +729,6 @@ EOF
   local project_name="$CONFIG_PROJECT"
   if [[ -n "$service_override" ]]; then
     service_name="$service_override"
-    project_name="$service_name"
   fi
 
   local backup_value="$CONFIG_BACKUP_ROOT"
@@ -762,7 +821,6 @@ EOF
   local project_name="$CONFIG_PROJECT"
   if [[ -n "$service_override" ]]; then
     service_name="$service_override"
-    project_name="$service_name"
   fi
 
   local backup_value="$CONFIG_BACKUP_ROOT"
