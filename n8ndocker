@@ -41,6 +41,7 @@ Uso: n8ndocker [--verbose] [--dry-run] <comando> [opcoes]
 Comandos:
   init    Prepara configuracao e estrutura de backup.
   backup  Exporta workflows do n8n com controle de versao.
+  import  Importa workflows .json para o container n8n.
   sync    Executa pull, backup e push do repositorio de backups.
 
 Opcoes globais:
@@ -655,6 +656,182 @@ EOF
   log "Proximo passo: cd \"$project_dir\" && n8ndocker backup ."
 }
 
+cmd_import() {
+  local compose_override=""
+  local service_override=""
+  local from_override=""
+  local inside_path="/data/import"
+  local project_path="."
+  local -a import_extra=()
+  local positional_set=0
+  local init_flag=0
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --compose-file)
+        [[ $# -lt 2 ]] && fatal 2 "Faltou argumento para --compose-file."
+        compose_override="$2"
+        shift 2
+        ;;
+      --service)
+        [[ $# -lt 2 ]] && fatal 2 "Faltou argumento para --service."
+        service_override="$2"
+        shift 2
+        ;;
+      --from)
+        [[ $# -lt 2 ]] && fatal 2 "Faltou argumento para --from."
+        from_override="$2"
+        shift 2
+        ;;
+      --inside)
+        [[ $# -lt 2 ]] && fatal 2 "Faltou argumento para --inside."
+        inside_path="$2"
+        shift 2
+        ;;
+      --init)
+        init_flag=1
+        shift
+        ;;
+      -h|--help)
+        cat <<'EOF'
+Uso: n8ndocker import [DIR] [opcoes]
+  --from <path>         Origem dos workflows (padrao: DIR/backup).
+  --inside <path>       Destino no container (padrao: /data/import).
+  --compose-file <yml>  Sobrescreve o arquivo docker compose.
+  --service <nome>      Sobrescreve o servico n8n.
+  --init                Prepara permissao no container antes de importar.
+Opcoes nao reconhecidas sao repassadas para 'n8n import:workflow'. Utilize '--' para encerrar as opcoes do n8ndocker.
+DIR padrao: diretoria atual.
+EOF
+        return 0
+        ;;
+      --)
+        shift
+        while [[ $# -gt 0 ]]; do
+          import_extra+=("$1")
+          shift
+        done
+        break
+        ;;
+      -* )
+        import_extra+=("$1")
+        shift
+        ;;
+      *)
+        if [[ $positional_set -eq 0 ]]; then
+          project_path="$1"
+          positional_set=1
+        else
+          import_extra+=("$1")
+        fi
+        shift
+        ;;
+    esac
+  done
+
+  local project_dir
+  project_dir=$(abs_path "$project_path")
+  if [[ ! -d "$project_dir" ]]; then
+    fatal 2 "Diretorio do projeto inexistente: $project_dir"
+  fi
+
+  if [[ -z "$inside_path" ]]; then
+    fatal 2 "Opcao --inside nao pode ser vazia."
+  fi
+  if [[ "$inside_path" == / ]]; then
+    fatal 2 "Destino no container nao pode ser '/'"
+  fi
+
+  check_docker_prereqs
+
+  local compose_file
+  if [[ -n "$compose_override" ]]; then
+    compose_file=$(resolve_path_relative "$project_dir" "$compose_override")
+    if [[ ! -f "$compose_file" ]]; then
+      fatal 2 "Arquivo compose nao encontrado: $compose_override"
+    fi
+  else
+    if ! compose_file=$(discover_compose_file "$project_dir"); then
+      fatal 2 "Nao foi possivel encontrar compose.yml ou docker-compose.yml em $project_dir. Use --compose-file."
+    fi
+  fi
+
+  local service_name
+  if [[ -n "$service_override" ]]; then
+    service_name="$service_override"
+  else
+    if ! service_name=$(discover_n8n_service "$project_dir" "$compose_file"); then
+      fatal 2 "Nao foi possivel detectar o servico n8n automaticamente. Use --service."
+    fi
+  fi
+
+  local src_root
+  if [[ -n "$from_override" ]]; then
+    src_root=$(resolve_path_relative "$project_dir" "$from_override")
+  else
+    src_root=$(abs_path "$project_dir/backup")
+  fi
+
+  local workflows_dir=""
+  local json_count=0
+  local candidate
+  for candidate in "$src_root/latest/workflows" "$src_root/workflows" "$src_root"; do
+    if [[ -d "$candidate" ]]; then
+      local count
+      count=$(find "$candidate" -maxdepth 1 -type f -name '*.json' 2>/dev/null | wc -l | tr -d '[:space:]')
+      if (( count > 0 )); then
+        workflows_dir="$candidate"
+        json_count=$count
+        break
+      fi
+    fi
+  done
+
+  if [[ -z "$workflows_dir" ]]; then
+    fatal 2 "Nenhum arquivo .json encontrado em $src_root."
+  fi
+
+  local -a compose_cmd=(docker compose --project-directory "$project_dir" -f "$compose_file")
+  if [[ $DRY_RUN -eq 0 ]]; then
+    if ! compose_service_running "$service_name" "${compose_cmd[@]}"; then
+      fatal 2 "Servico $service_name nao esta em execucao. Use 'docker compose up -d $service_name'."
+    fi
+  else
+    log "[dry-run] $(quote_cmd "${compose_cmd[@]}" ps --status=running --services)  # verificacao de servico"
+  fi
+
+  local exec_user="node"
+  local inside_q
+  printf -v inside_q '%q' "$inside_path"
+  if [[ $init_flag -eq 1 ]]; then
+    local root_user="root"
+    local prepare_root_cmd="mkdir -p $inside_q && chown -R $exec_user:$exec_user $inside_q"
+    if ! run_cmd "${compose_cmd[@]}" exec -T -u "$root_user" "$service_name" bash -lc "$prepare_root_cmd"; then
+      fatal 3 "Falha ao ajustar permissao de $inside_path no container."
+    fi
+  fi
+  local prepare_cmd="mkdir -p $inside_q && rm -rf $inside_q/*"
+  if ! run_cmd "${compose_cmd[@]}" exec -T -u "$exec_user" "$service_name" bash -lc "$prepare_cmd"; then
+    fatal 3 "Falha ao preparar destino $inside_path no container."
+  fi
+
+  if ! run_cmd "${compose_cmd[@]}" cp "$workflows_dir/." "$service_name:$inside_path/"; then
+    fatal 3 "Falha ao copiar workflows para $service_name:$inside_path."
+  fi
+
+  local -a import_cmd=("${compose_cmd[@]}" exec -T -u "$exec_user" "$service_name" n8n import:workflow --separate --input "$inside_path")
+  if [[ ${#import_extra[@]} -gt 0 ]]; then
+    import_cmd+=("${import_extra[@]}")
+  fi
+  if ! run_cmd "${import_cmd[@]}"; then
+    fatal 3 "Falha ao importar workflows via n8n import:workflow."
+  fi
+
+  log "Workflows importados: $json_count"
+  log "Origem: $workflows_dir"
+  log "Destino: $service_name:$inside_path"
+}
+
 cmd_backup() {
   local compose_override=""
   local service_override=""
@@ -908,7 +1085,7 @@ main() {
         usage
         exit 0
         ;;
-      init|backup|sync)
+      init|backup|import|sync)
         subcommand="$1"
         shift
         break
@@ -931,6 +1108,7 @@ main() {
   case "$subcommand" in
     init) cmd_init "$@" ;;
     backup) cmd_backup "$@" ;;
+    import) cmd_import "$@" ;;
     sync) cmd_sync "$@" ;;
   esac
 }
